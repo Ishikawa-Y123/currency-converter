@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>通貨換算アプリ</title>
+
+<style>
+  body {
+    height: 100vh;
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(180deg, #f8fafc, #ffffff);
+    color: #111827;
+  }
+
+  .card {
+    width: 360px;
+    padding: 24px;
+    border-radius: 16px;
+    text-align: left;
+    background: #ffffff;
+    border: 1px solid #d1d5db;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
+  }
+
+  h1 {
+    margin: 0 0 16px;
+    text-align: center;
+    font-size: 20px;
+    color: #2563eb;
+  }
+
+  label {
+    display: block;
+    margin: 10px 0 6px;
+    font-weight: 500;
+  }
+
+  select, input, button {
+    width: 100%;
+    padding: 10px;
+    border-radius: 8px;
+    font-size: 16px;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #111827;
+    outline: none;
+    transition: all 0.2s ease;
+  }
+
+  select:focus, input:focus {
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.3);
+  }
+
+  button {
+    background: linear-gradient(90deg, #3b82f6, #60a5fa);
+    color: white;
+    border: none;
+    cursor: pointer;
+    margin-top: 10px;
+    margin-bottom: 16px;
+    font-weight: bold;
+    transition: opacity 0.2s ease;
+  }
+
+  button:hover {
+    opacity: 0.9;
+  }
+
+  .muted {
+    font-size: 12px;
+    color: #6b7280;
+    margin-top: 8px;
+    text-align: center;
+  }
+
+  #error {
+    color: #dc2626;
+    font-size: 13px;
+    margin-top: 8px;
+    text-align: center;
+    display: none;
+    white-space: pre-wrap;
+  }
+</style>
+
+<body>
+  <div class="card">
+    <h1>通貨換算アプリ</h1>
+
+    <label>変換元</label>
+    <select id="from">
+      <option value="JPY">日本円（JPY）</option>
+      <option value="KRW">韓国ウォン（KRW）</option>
+      <option value="SGD">シンガポールドル（SGD）</option>
+      <option value="USD">アメリカドル（USD）</option>
+    </select>
+
+    <label>変換先</label>
+    <select id="to">
+      <option value="USD">アメリカドル（USD）</option>
+      <option value="JPY">日本円（JPY）</option>
+      <option value="KRW">韓国ウォン（KRW）</option>
+      <option value="SGD">シンガポールドル（SGD）</option>
+    </select>
+
+    <label>金額（変換元）</label>
+    <input id="amount" type="number" min="0" step="0.01" placeholder="例: 1000" />
+
+    <button id="convert">換算する</button>
+
+    <input id="result" type="text" readonly placeholder="結果がここに表示されます" />
+
+    <div id="error"></div>
+    <div class="muted" id="rate-info">レート取得中…</div>
+    <div class="muted" id="source"></div>
+  </div>
+
+  <script>
+  
+    const RAW_APP_ID = "2ec192cfbccef18a6d589711";
+    const APP_ID = RAW_APP_ID.replace(/\s|\u200B|\u200C|\u200D|\uFEFF/g, "");
+
+    const $ = id => document.getElementById(id);
+    const from = $("from"), to = $("to"), amount = $("amount"), result = $("result");
+    const info = $("rate-info"), err = $("error"), source = $("source");
+
+    let rates = null;
+
+    async function fetchWithTimeout(url, ms = 8000) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), ms);
+      try {
+        return await fetch(url, { cache: "no-store", mode: "cors", signal: ctrl.signal });
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    async function tryOXR() {
+      if (!APP_ID) throw new Error("APP ID 未設定");
+      const url = `https://openexchangerates.org/api/latest.json?app_id=${APP_ID}&symbols=USD,JPY,KRW,SGD`;
+      const r = await fetchWithTimeout(url);
+      const txt = await r.text(); let d;
+      try { d = JSON.parse(txt); } catch { throw new Error("OXR JSON解析失敗: " + txt.slice(0, 120)); }
+      if (!r.ok || d?.error) throw new Error("OXR: " + (d.message || d.description || `HTTP ${r.status}`));
+      return { rates: d.rates, ts: d.timestamp * 1000, src: "Open Exchange Rates" };
+    }
+
+    async function tryHost() {
+      const r = await fetchWithTimeout("https://api.exchangerate.host/latest?base=USD&symbols=USD,JPY,KRW,SGD");
+      const d = await r.json();
+      if (!r.ok || !d?.rates) throw new Error("exchangerate.host 取得失敗");
+      return { rates: d.rates, ts: Date.parse(d.date), src: "ExchangeRate.host" };
+    }
+
+    async function tryERAPI() {
+      const r = await fetchWithTimeout("https://open.er-api.com/v6/latest/USD");
+      const d = await r.json();
+      if (d?.result !== "success" || !d?.rates) throw new Error("ER-API 取得失敗");
+      return {
+        rates: { USD: 1, JPY: d.rates.JPY, KRW: d.rates.KRW, SGD: d.rates.SGD },
+        ts: Date.parse(d.time_last_update_utc),
+        src: "open.er-api.com"
+      };
+    }
+
+    async function loadRates() {
+      err.style.display = "none"; info.textContent = "レート取得中…"; source.textContent = ""; rates = null;
+      const tries = [tryOXR, tryHost, tryERAPI];
+      let lastErr = "";
+      for (const f of tries) {
+        try {
+          const d = await f(); rates = d.rates;
+          info.textContent = "更新: " + new Date(d.ts).toLocaleString();
+          source.textContent = "取得元: " + d.src;
+          return;
+        } catch (e) { lastErr = String(e.message); }
+      }
+      const FIXED = { USD: 1, JPY: 150, KRW: 1400, SGD: 1.35 };
+      rates = FIXED;
+      info.textContent = "取得元: 固定レート（オフライン）";
+      source.textContent = "ネットワーク失敗: " + lastErr;
+    }
+
+    function convert() {
+      err.style.display = "none";
+      if (!rates) { showErr("レート未取得です。"); return; }
+      const a = parseFloat(amount.value);
+      if (!Number.isFinite(a)) { showErr("金額を正しく入力してください。"); return; }
+      const fr = rates[from.value], toR = rates[to.value];
+      if (!fr || !toR) { showErr("通貨の組合せが不正です。"); return; }
+      const val = (a / fr) * toR;
+      result.value = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 4 }).format(val);
+    }
+
+    function showErr(m) { err.textContent = m; err.style.display = "block"; }
+
+    document.getElementById("convert").addEventListener("click", convert);
+    amount.addEventListener("keydown", e => { if (e.key === "Enter") convert(); });
+
+    loadRates();
+  </script>
+</body>
+</html>
